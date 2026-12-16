@@ -21,7 +21,6 @@ class ExitCode(enum.Enum):
     ALREADY_RUNNING = (6, 'fenced is already running')
     NO_PANIC = (7, 'fenced called with no panic flag')
     RESERVATION_HELD = (8, 'Another host holds the reservation on a disk')
-    FORCE_RESERVE_ERROR = (9, 'A disk failed to be reserved during a forced start')
 
 
 class Fence(object):
@@ -66,23 +65,23 @@ class Fence(object):
             # again after this error, it will return the data
             # requested with no errors.
             # (i'm looking at you STEC ZeusRAM)
-            tries = 2
-            for i in range(tries):
+            disk = None
+            for _ in range(2):
                 try:
                     disk = Disk(self, disk_name, log_info=disk_info)
                     remote_keys.update(disk.get_keys()[1])
+                    break
                 except Exception:
                     logger.warning('Retrying to read keys for disk %r', disk_name)
-                    if i < tries - 1:
-                        continue
-                    else:
-                        unsupported.append(disk_name)
-            self._disks.add(disk)
+            else:
+                unsupported.append(disk_name)
+            if disk is not None:
+                self._disks.add(disk)
 
         if unsupported:
             logger.warning('Disks without support for SCSI-3 PR: %s', ','.join(unsupported))
 
-        return remote_keys, set(unsupported)
+        return remote_keys
 
     def signal_handler(self, signum, frame):
         if signum == signal.SIGHUP:
@@ -95,7 +94,8 @@ class Fence(object):
         self.hostid = self.get_hostid()
         logger.info('Host ID: 0x%x.', self.hostid)
 
-        remote_keys, unsupported = self.load_disks()
+        held = set(self._disks) if reload else set()
+        remote_keys = self.load_disks()
         if not self._disks:
             logger.error('No disks available, exiting.')
             sys.exit(ExitCode.REGISTER_ERROR.value[0])
@@ -112,25 +112,19 @@ class Fence(object):
                 logger.info('Reservation keys unchanged.')
 
         newkey = int(time.time()) & 0xffffffff
-        failed_disks = self._disks.reset_keys(newkey)
+        failed_disks = self._disks.reset_keys(newkey, held)
         if failed_disks:
-            held = [d for d in failed_disks if d.foreign_holder is not None]
-            if held:
+            foreign = [d for d in failed_disks if d.foreign_holder is not None]
+            if foreign:
                 # Do not drop a disk that another host holds. The pool would be
                 # imported on a disk that rejects the writes of this host.
-                logger.error('Another host holds the reservation on %s, exiting.',
-                             ', '.join(f'{d.name} ({fmt_key(d.foreign_holder)})' for d in held))
+                err = 'Another host holds the reservation on ' + ', '.join(
+                    f'{d.name} ({fmt_key(d.foreign_holder)})' for d in foreign)
+                if reload:
+                    # This host has the pools imported, so panic as the loop does.
+                    raise PanicExit(err)
+                logger.error('%s, exiting.', err)
                 sys.exit(ExitCode.RESERVATION_HELD.value[0])
-
-            if force and not reload:
-                # A forced start does not make sure that the other controller
-                # stopped. A disk that we did not reserve can still be in use by
-                # the other controller. Disks that do not support reservations
-                # are not included, because fenced cannot reserve them in any mode.
-                failed = [d.name for d in failed_disks if d.name not in unsupported]
-                if failed:
-                    logger.error('Forced start failed to reserve %s, exiting.', ', '.join(failed))
-                    sys.exit(ExitCode.FORCE_RESERVE_ERROR.value[0])
 
             rate = int((len(failed_disks) / len(self._disks)) * 100)
             if rate > 10:

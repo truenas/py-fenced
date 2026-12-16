@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as fut_wait
 
 from fenced.scsi_generic import inquiry
 
-from libsgio import SCSIErrorException, SCSI_OPCODES, SCSIDevice as SCSI
+from libsgio import SCSIDevice as SCSI
 from nvme import NvmeDevice as NVME
 
 SET_DISKS_CAP = 30
@@ -106,8 +106,18 @@ class Disks(dict):
     def register_keys(self, newkey):
         return self._run_batch('register_key', [newkey], disks=self._get_set_disks())
 
-    def reset_keys(self, newkey):
-        return self._run_batch('reset_keys', [newkey])
+    def reset_keys(self, newkey, held=()):
+        """
+        Take the reservation on all disks. `held` names the disks that this host
+        held before a reload. On these disks, do not take the reservation from
+        another host: if another host holds one of them, it took the disk from us.
+        """
+        failed = set()
+        for preempt in (True, False):
+            disks = [d for d in self.values() if (d.name in held) != preempt]
+            if disks:
+                failed |= self._run_batch('reset_keys', [newkey, preempt], disks=disks)
+        return failed
 
 
 class Disk(object):
@@ -157,12 +167,6 @@ class Disk(object):
         newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
         self.disk.update_key(self.curkey, newkey)
         self.curkey = newkey
-        # A host that is registered but is not the reservation holder can also
-        # replace its key. Thus a successful replace does not prove that this
-        # host holds the disk, and we must read the holder.
-        holder = self.get_reservation()['reservation']
-        if holder != newkey:
-            raise OSError(f'{self.name}: reservation holder is {fmt_key(holder)}, not {fmt_key(newkey)}')
 
     def reset_keys(self, newkey, preempt=True):
         """
@@ -176,14 +180,19 @@ class Disk(object):
         with the current key.
         """
         newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
-        self.foreign_holder = None
+        self.foreign_holder = holder = None
         for attempt in range(1, RESET_ATTEMPTS + 1):
             try:
                 self._reset_keys(newkey, preempt)
             except Exception:
                 logger.warning('%s: failed to reset the reservation (attempt %d of %d)',
                                self.name, attempt, RESET_ATTEMPTS, exc_info=True)
-            holder = self.get_reservation()['reservation']
+            try:
+                holder = self.get_reservation()['reservation']
+            except Exception:
+                logger.warning('%s: failed to read the reservation (attempt %d of %d)',
+                               self.name, attempt, RESET_ATTEMPTS, exc_info=True)
+                continue
             if holder == newkey:
                 self.curkey = newkey
                 return
@@ -206,19 +215,7 @@ class Disk(object):
                 # reservation isn't ours so register new key
                 # and preempt the other reservation
                 self.disk.register_ignore_key(newkey)
-                try:
-                    self.disk.preempt_key(reservation['reservation'], newkey)
-                except SCSIErrorException as e:
-                    if e.args and e.args[0] == SCSI_OPCODES.RESERVATION_CONFLICT:
-                        # the logic by which we check if the reservation is "owned"
-                        # by this host is custom logic that was written by us and is
-                        # flawed. The spec for handling pr keys defines a command
-                        # that can be used to determine if this host is the current
-                        # reservation holder. Since we don't have this, we check
-                        # for reservation conflict and try to "update" the key since
-                        # getting a reservation conflict when trying to preempt the
-                        # current key typically means this host is the current owner
-                        self.disk.reserve_key(newkey)
+                self.disk.preempt_key(reservation['reservation'], newkey)
             elif reservation['reservation'] >> 32 == self.fence.hostid:
                 # reservation is owned by us so simply update
                 # the existing reservation with the new key
