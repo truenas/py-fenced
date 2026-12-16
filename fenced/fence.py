@@ -4,7 +4,7 @@ import sys
 import time
 import signal
 
-from fenced.disks import Disk, Disks
+from fenced.disks import Disk, Disks, fmt_key
 from fenced.exceptions import PanicExit, ExcludeDisksError
 from fenced.utils import load_disks_impl
 
@@ -20,6 +20,8 @@ class ExitCode(enum.Enum):
     UNKNOWN = (5, 'Unhandled exception')
     ALREADY_RUNNING = (6, 'fenced is already running')
     NO_PANIC = (7, 'fenced called with no panic flag')
+    RESERVATION_HELD = (8, 'Another host holds the reservation on a disk')
+    FORCE_RESERVE_ERROR = (9, 'A disk failed to be reserved during a forced start')
 
 
 class Fence(object):
@@ -80,7 +82,7 @@ class Fence(object):
         if unsupported:
             logger.warning('Disks without support for SCSI-3 PR: %s', ','.join(unsupported))
 
-        return remote_keys
+        return remote_keys, set(unsupported)
 
     def signal_handler(self, signum, frame):
         if signum == signal.SIGHUP:
@@ -89,11 +91,11 @@ class Fence(object):
             logger.info('SIGUSR1 received, logging information')
             self.log_info()
 
-    def init(self, force):
+    def init(self, force, reload=False):
         self.hostid = self.get_hostid()
         logger.info('Host ID: 0x%x.', self.hostid)
 
-        remote_keys = self.load_disks()
+        remote_keys, unsupported = self.load_disks()
         if not self._disks:
             logger.error('No disks available, exiting.')
             sys.exit(ExitCode.REGISTER_ERROR.value[0])
@@ -112,6 +114,24 @@ class Fence(object):
         newkey = int(time.time()) & 0xffffffff
         failed_disks = self._disks.reset_keys(newkey)
         if failed_disks:
+            held = [d for d in failed_disks if d.foreign_holder is not None]
+            if held:
+                # Do not drop a disk that another host holds. The pool would be
+                # imported on a disk that rejects the writes of this host.
+                logger.error('Another host holds the reservation on %s, exiting.',
+                             ', '.join(f'{d.name} ({fmt_key(d.foreign_holder)})' for d in held))
+                sys.exit(ExitCode.RESERVATION_HELD.value[0])
+
+            if force and not reload:
+                # A forced start does not make sure that the other controller
+                # stopped. A disk that we did not reserve can still be in use by
+                # the other controller. Disks that do not support reservations
+                # are not included, because fenced cannot reserve them in any mode.
+                failed = [d.name for d in failed_disks if d.name not in unsupported]
+                if failed:
+                    logger.error('Forced start failed to reserve %s, exiting.', ', '.join(failed))
+                    sys.exit(ExitCode.FORCE_RESERVE_ERROR.value[0])
+
             rate = int((len(failed_disks) / len(self._disks)) * 100)
             if rate > 10:
                 logger.error('Failed to reset reservations on %d%% of the disks, exiting.', rate)
@@ -130,7 +150,7 @@ class Fence(object):
         while True:
             if self._reload:
                 logger.info('SIGHUP received, reloading.')
-                key = self.init(True)
+                key = self.init(True, reload=True)
                 self._reload = False
 
             key = 2 if key > 0xffffffff else key + 1
@@ -148,11 +168,17 @@ class Fence(object):
                         logger.warning(err)
                         raise PanicExit(err)
 
-                # getting here means we need to try and reset the reservations on the disk
+                # getting here means we need to try and reset the reservations on the disk.
+                # Do not preempt: if another host took the disk after the read above, it
+                # must keep the disk and this host must panic.
                 logger.warning('Trying to reset reservation for %r', failed_disk.name)
                 try:
-                    failed_disk.reset_keys(key)
+                    failed_disk.reset_keys(key, preempt=False)
                 except Exception:
+                    if failed_disk.foreign_holder is not None:
+                        err = f'Reservation on {failed_disk.name!r} preempted!'
+                        logger.warning(err)
+                        raise PanicExit(err)
                     logger.warning('Failed to reset reservation on %r', failed_disk.name, exc_info=True)
                     self._disks.remove(failed_disk)
                     pass
