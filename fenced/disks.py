@@ -7,7 +7,12 @@ from libsgio import SCSIErrorException, SCSI_OPCODES, SCSIDevice as SCSI
 from nvme import NvmeDevice as NVME
 
 SET_DISKS_CAP = 30
+RESET_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
+
+
+def fmt_key(key):
+    return None if key is None else f'0x{key:x}'
 
 
 class Disks(dict):
@@ -112,6 +117,7 @@ class Disk(object):
         self.name = name
         self.log_info = log_info
         self.curkey = None
+        self.foreign_holder = None
         self.disk = self.__parse_disk(f'/dev/{name}')
 
     def __repr__(self):
@@ -151,12 +157,52 @@ class Disk(object):
         newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
         self.disk.update_key(self.curkey, newkey)
         self.curkey = newkey
+        # A host that is registered but is not the reservation holder can also
+        # replace its key. Thus a successful replace does not prove that this
+        # host holds the disk, and we must read the holder.
+        holder = self.get_reservation()['reservation']
+        if holder != newkey:
+            raise OSError(f'{self.name}: reservation holder is {fmt_key(holder)}, not {fmt_key(newkey)}')
 
-    def reset_keys(self, newkey):
-        reservation = self.get_reservation()
+    def reset_keys(self, newkey, preempt=True):
+        """
+        Make this host the reservation holder, then read the holder to make sure.
+        If `preempt` is False, do not take a reservation that another host holds.
+
+        _reset_keys() preempts the holder key that it read before. The holder
+        replaces its key at each interval. If it does that between the read and
+        the preempt, the preempt can complete with success and change nothing.
+        Thus we read the holder again, and if it is not this host, we try again
+        with the current key.
+        """
         newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
+        self.foreign_holder = None
+        for attempt in range(1, RESET_ATTEMPTS + 1):
+            try:
+                self._reset_keys(newkey, preempt)
+            except Exception:
+                logger.warning('%s: failed to reset the reservation (attempt %d of %d)',
+                               self.name, attempt, RESET_ATTEMPTS, exc_info=True)
+            holder = self.get_reservation()['reservation']
+            if holder == newkey:
+                self.curkey = newkey
+                return
+            if not preempt and holder is not None and holder >> 32 != self.fence.hostid:
+                break
+            logger.warning('%s: reservation holder is %s, not %s (attempt %d of %d)',
+                           self.name, fmt_key(holder), fmt_key(newkey), attempt, RESET_ATTEMPTS)
+
+        if holder is not None and holder >> 32 != self.fence.hostid:
+            self.foreign_holder = holder
+        raise OSError(f'{self.name}: this host is not the reservation holder')
+
+    def _reset_keys(self, newkey, preempt=True):
+        reservation = self.get_reservation()
         if reservation['reservation'] is not None:
             if reservation['reservation'] >> 32 != self.fence.hostid:
+                if not preempt:
+                    # reset_keys() reads the holder and stops
+                    return
                 # reservation isn't ours so register new key
                 # and preempt the other reservation
                 self.disk.register_ignore_key(newkey)
@@ -184,4 +230,3 @@ class Disk(object):
         else:
             self.disk.register_ignore_key(newkey)
             self.disk.reserve_key(newkey)
-        self.curkey = newkey
