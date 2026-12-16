@@ -15,6 +15,22 @@ def fmt_key(key):
     return None if key is None else f'0x{key:x}'
 
 
+def read_wwid(name):
+    """
+    Return the identity of a disk. The kernel keeps it from the scan of the
+    disk, so this read sends no command to the disk. Unlike the device name,
+    it does not change between controllers or after a reboot. A disk without
+    one keys on its name.
+    """
+    for path in (f'/sys/block/{name}/device/wwid', f'/sys/block/{name}/wwid'):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            pass
+    return name
+
+
 class Disks(dict):
 
     def __init__(self, fence):
@@ -108,13 +124,13 @@ class Disks(dict):
 
     def reset_keys(self, newkey, held=()):
         """
-        Take the reservation on all disks. `held` names the disks that this host
-        held before a reload. On these disks, do not take the reservation from
-        another host: if another host holds one of them, it took the disk from us.
+        Take the reservation on all disks. `held` is the set of WWIDs of the disks
+        that this host held before. On these disks, do not take the reservation
+        from another host: if another host holds one of them, it took the disk.
         """
         failed = set()
         for preempt in (True, False):
-            disks = [d for d in self.values() if (d.name in held) != preempt]
+            disks = [d for d in self.values() if (d.wwid in held) != preempt]
             if disks:
                 failed |= self._run_batch('reset_keys', [newkey, preempt], disks=disks)
         return failed
@@ -125,6 +141,7 @@ class Disk(object):
     def __init__(self, fence, name, log_info=None):
         self.fence = fence
         self.name = name
+        self.wwid = read_wwid(name)
         self.log_info = log_info
         self.curkey = None
         self.foreign_holder = None
@@ -180,26 +197,28 @@ class Disk(object):
         with the current key.
         """
         newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
-        self.foreign_holder = holder = None
-        for attempt in range(1, RESET_ATTEMPTS + 1):
+        self.foreign_holder = None
+        # The retries are for the race with the key replace of the other host,
+        # which only a preempt can meet.
+        attempts = RESET_ATTEMPTS if preempt else 1
+        for attempt in range(1, attempts + 1):
+            holder = None
             try:
                 self._reset_keys(newkey, preempt)
             except Exception:
                 logger.warning('%s: failed to reset the reservation (attempt %d of %d)',
-                               self.name, attempt, RESET_ATTEMPTS, exc_info=True)
+                               self.name, attempt, attempts, exc_info=True)
             try:
                 holder = self.get_reservation()['reservation']
             except Exception:
                 logger.warning('%s: failed to read the reservation (attempt %d of %d)',
-                               self.name, attempt, RESET_ATTEMPTS, exc_info=True)
+                               self.name, attempt, attempts, exc_info=True)
                 continue
             if holder == newkey:
                 self.curkey = newkey
                 return
-            if not preempt and holder is not None and holder >> 32 != self.fence.hostid:
-                break
             logger.warning('%s: reservation holder is %s, not %s (attempt %d of %d)',
-                           self.name, fmt_key(holder), fmt_key(newkey), attempt, RESET_ATTEMPTS)
+                           self.name, fmt_key(holder), fmt_key(newkey), attempt, attempts)
 
         if holder is not None and holder >> 32 != self.fence.hostid:
             self.foreign_holder = holder
