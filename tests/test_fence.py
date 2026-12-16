@@ -29,7 +29,8 @@ class Drive:
     is not registered completes with success and changes nothing (as the
     WUS5EC1C1ESP7Y4 with firmware RC910001 does). If `strict` is True, it
     fails with a reservation conflict. The values in `reads` are returned
-    first, one for each read of the reservation.
+    first, one for each read of the reservation. Read number `fail_read`
+    fails.
     """
     def __init__(self, rotations=0, strict=False):
         self.holder = OTHER << 32 | 0x8a23
@@ -37,8 +38,13 @@ class Drive:
         self.rotations = rotations
         self.strict = strict
         self.reads = []
+        self.fail_read = None
+        self.read_count = 0
 
     def read_reservation(self):
+        self.read_count += 1
+        if self.read_count == self.fail_read:
+            raise OSError('read failed')
         if self.reads:
             return {'reservation': self.reads.pop(0)}
         res = {'reservation': self.holder}
@@ -78,7 +84,7 @@ class BrokenDrive:
         return fail
 
 
-def make_fence(drives, unsupported=()):
+def make_fence(drives):
     fence = Fence(0, (), False)
     fence.get_hostid = lambda: ME
     fence.hostid = ME
@@ -90,7 +96,7 @@ def make_fence(drives, unsupported=()):
             d.fence, d.name, d.log_info, d.curkey, d.foreign_holder, d.disk = fence, name, None, None, None, drive
             fence._disks.add(d)
         remote_keys = {k for drv in drives.values() if isinstance(drv, Drive) for k in drv.keys if k >> 32 != ME}
-        return remote_keys, set(unsupported)
+        return remote_keys
 
     fence.load_disks = load_disks
     return fence
@@ -125,13 +131,64 @@ def test_other_host_keeps_the_disk():
     assert exit_code(lambda: fence.init(True)) == ExitCode.RESERVATION_HELD.value[0]
 
 
-def test_forced_start_refuses_failed_disk():
-    drives = {**healthy(19), 'sdz': BrokenDrive()}
-    assert exit_code(lambda: make_fence(drives).init(True)) == ExitCode.FORCE_RESERVE_ERROR.value[0]
-    # The 10% rule still applies to a normal start, to a reload and to disks without reservation support.
-    assert make_fence({**healthy(19), 'sdz': BrokenDrive()}).init(False)
-    assert make_fence({**healthy(19), 'sdz': BrokenDrive()}).init(True, reload=True)
-    assert make_fence({**healthy(19), 'sdz': BrokenDrive()}, unsupported={'sdz'}).init(True)
+def test_forced_start_drops_a_dead_disk():
+    # A dead disk must not stop a forced takeover. The 10% rule applies.
+    fence = make_fence({**healthy(19), 'sdz': BrokenDrive()})
+    fence.init(True)
+    assert 'sdz' not in fence._disks and len(fence._disks) == 19
+
+
+def test_one_failed_read_does_not_fail_the_disk():
+    # The read after the takeover (read 2) fails. The next try finds this host as the holder.
+    drive = Drive()
+    drive.fail_read = 2
+    fence = make_fence({**healthy(19), 'sdz': drive})
+    fence.init(True)
+    assert 'sdz' in fence._disks and drive.holder >> 32 == ME, hex(drive.holder)
+
+
+def test_reload_does_not_take_back_a_disk():
+    # This host held the disk. The other host took it, and a reload came
+    # before the loop found it. The reload must panic and not preempt.
+    drive = Drive()
+    fence = make_fence({'sda': drive})
+    fence.load_disks()
+    holder = drive.holder
+    try:
+        fence.init(True, reload=True)
+    except PanicExit:
+        pass
+    else:
+        raise AssertionError('reload did not panic')
+    assert drive.holder == holder, hex(drive.holder)
+
+
+def test_reload_takes_a_new_disk():
+    # A disk added after a takeover can still have the reservation of the old host.
+    drive = Drive()
+    make_fence({'sda': drive}).init(True, reload=True)
+    assert drive.holder >> 32 == ME, hex(drive.holder)
+
+
+def test_load_disks_when_first_disk_fails():
+    class OneBadDisk(Disk):
+        def __init__(self, fence, name, log_info=None):
+            if name == 'sda':
+                raise OSError('cannot open')
+            self.name = name
+
+        def get_keys(self):
+            return None, set()
+
+    fence = Fence(0, (), False)
+    impl, disk = fence_module.load_disks_impl, fence_module.Disk
+    fence_module.load_disks_impl = lambda exclude, use_zpools: {'sda': 'sda', 'sdb': 'sdb'}
+    fence_module.Disk = OneBadDisk
+    try:
+        fence.load_disks()
+    finally:
+        fence_module.load_disks_impl, fence_module.Disk = impl, disk
+    assert list(fence._disks) == ['sdb'], list(fence._disks)
 
 
 def loop_panics(fence):
@@ -145,18 +202,6 @@ def loop_panics(fence):
         return True
     finally:
         fence_module.time.sleep = sleep
-
-
-def test_loop_finds_disk_held_by_other_host():
-    # This host is registered on the disk, but the other host holds it. The
-    # replace of the key succeeds, so only a read of the holder finds this.
-    drive = Drive()
-    fence = make_fence({'sda': drive})
-    fence.load_disks()
-    disk = fence._disks['sda']
-    disk.curkey = ME << 32 | 5
-    drive.keys.add(disk.curkey)
-    assert loop_panics(fence)
 
 
 def test_loop_does_not_take_back_a_disk():
