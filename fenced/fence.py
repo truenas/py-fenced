@@ -31,6 +31,7 @@ class Fence(object):
         self._use_zpools = use_zpools
         self._disks = Disks(self)
         self._reload = False
+        self._held = set()  # WWIDs of the disks that this host held at any time
         self.hostid = None
 
     def get_hostid(self):
@@ -94,7 +95,6 @@ class Fence(object):
         self.hostid = self.get_hostid()
         logger.info('Host ID: 0x%x.', self.hostid)
 
-        held = set(self._disks) if reload else set()
         remote_keys = self.load_disks()
         if not self._disks:
             logger.error('No disks available, exiting.')
@@ -112,9 +112,13 @@ class Fence(object):
                 logger.info('Reservation keys unchanged.')
 
         newkey = int(time.time()) & 0xffffffff
-        failed_disks = self._disks.reset_keys(newkey, held)
+        failed_disks = self._disks.reset_keys(newkey, self._held)
         if failed_disks:
             foreign = [d for d in failed_disks if d.foreign_holder is not None]
+            if reload:
+                # On a reload, a new disk that another host holds is an ordinary
+                # failure. Only a disk that this host held was taken from it.
+                foreign = [d for d in foreign if d.wwid in self._held]
             if foreign:
                 # Do not drop a disk that another host holds. The pool would be
                 # imported on a disk that rejects the writes of this host.
@@ -133,6 +137,7 @@ class Fence(object):
             for disk in failed_disks:
                 self._disks.remove(disk)
 
+        self._held.update(d.wwid for d in self._disks.values())
         logger.info('Persistent reservation set on %d disks.', len(self._disks))
 
         return newkey
