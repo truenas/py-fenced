@@ -1,3 +1,10 @@
+fenced (1.0.0-0~truenas+1) unstable; urgency=medium
+
+  * Build from pyproject.toml, and add the rules for agents and the CI
+    workflows for ruff and pytest.
+
+ -- Caleb <yocalebo@gmail.com>  Mon, 21 Dec 2026 00:00:00 +0000
+
 fenced (0.3) experimental; urgency=medium
 
   [ Caleb St. John ]
