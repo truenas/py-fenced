@@ -1,3 +1,10 @@
+fenced (1.1.1-0~truenas+1) unstable; urgency=medium
+
+  * Close the file of a disk that fenced drops at once, and not when the
+    cyclic garbage collector runs.
+
+ -- Caleb <yocalebo@gmail.com>  Mon, 21 Dec 2026 00:00:00 +0000
+
 fenced (1.1.0-0~truenas+1) unstable; urgency=medium
 
   * Send the reservation commands through truenas_pydisk in place of

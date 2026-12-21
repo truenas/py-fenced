@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fenced"
 description = "TrueNAS fencing daemon"
-version = "1.1.0"
+version = "1.1.1"
 requires-python = ">=3.13"
 license = "BSD-3-Clause"
 
