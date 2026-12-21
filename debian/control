@@ -12,11 +12,9 @@ Homepage: https://github.com/truenas/py-fenced
 
 Package: python3-fenced
 Architecture: all
-Depends: python3-nvme,
-         python3-sgio,
+Depends: python3-truenas-pydisk,
          ${misc:Depends},
          ${python3:Depends}
 Description: Python daemon for automatically managing
  SCSI-3 Persistent Reservations as well as NVMe persistent
- reservations. Depends on <https://github.com/truenas/py-sgio>
- and <https://github.com/truenas/py-nvme>.
+ reservations. Depends on <https://github.com/truenas/truenas_pydisk>.

@@ -1,12 +1,17 @@
+from dataclasses import dataclass, field
 import enum
 import logging
 import signal
 import sys
 import time
+from types import FrameType
 
-from fenced.disks import Disk, Disks, fmt_key
-from fenced.exceptions import ExcludeDisksError, PanicExit
-from fenced.utils import load_disks_impl
+from truenas_pydisk.info import list_disks
+
+from fenced.disks import BATCH_SIZE, Disk, fmt_key, is_ours, open_disk, run_batch
+from fenced.exceptions import PanicExit
+
+__all__ = ("ID_FILE", "ExitCode", "Fence", "read_hostid")
 
 logger = logging.getLogger(__name__)
 ID_FILE = "/etc/machine-id"
@@ -23,41 +28,53 @@ class ExitCode(enum.Enum):
     RESERVATION_HELD = (8, "Another host holds the reservation on a disk")
 
 
-class Fence(object):
-    def __init__(self, interval, exclude_disks, use_zpools):
-        self._interval = interval
-        self._exclude_disks = exclude_disks
-        self._use_zpools = use_zpools
-        self._disks = Disks(self)
-        self._reload = False
-        self._held = set()  # WWIDs of the disks that this host held at any time
-        self.hostid = None
+def read_hostid() -> int:
+    try:
+        with open(ID_FILE) as f:
+            return int(f.read(8), 16)
+    except Exception:
+        logger.error("failed to generate unique id", exc_info=True)
+        sys.exit(ExitCode.UNKNOWN.value[0])
 
-    def get_hostid(self):
-        try:
-            with open(ID_FILE) as f:
-                return int(f.read(8), 16)
-        except Exception:
-            logger.error("failed to generate unique id", exc_info=True)
-            sys.exit(ExitCode.UNKNOWN.value[0])
 
-    def load_disks(self):
+@dataclass(slots=True, kw_only=True)
+class Fence:
+    interval: int
+    """The time in seconds between two changes of the key."""
+    exclude_disks: tuple[str, ...]
+    """The names of the disks that fenced does not reserve, such as the boot disks."""
+    hostid: int = 0
+    """The host ID of this controller. init() reads it from `/etc/machine-id`."""
+    disks: dict[str, Disk] = field(default_factory=dict)
+    """The disks that this host holds, by name."""
+    held: set[str] = field(default_factory=set)
+    """
+    The WWIDs of the disks that this host held at any time. A reload does not take
+    these disks from another host.
+    """
+    window: int = 0
+    """Where the next window of register_key() starts."""
+    reload_requested: bool = False
+    """True when SIGHUP asked for a reload. The loop reloads before the next key."""
+
+    def load_disks(self) -> set[int]:
         logger.info("Clearing disks (if any)")
-        self._disks.clear()
+        self.disks.clear()
 
         logger.info("Loading disks")
         try:
-            disks = load_disks_impl(self._exclude_disks, self._use_zpools)
+            names = [
+                name
+                for name in list_disks()
+                if name.startswith(("sd", "nvme")) and name not in self.exclude_disks
+            ]
         except Exception:
-            logger.error("unhandled exception enumerating disk info", exc_info=True)
-            sys.exit(ExitCode.UNKNOWN.value[0])
-        else:
-            if disks and not set(disks) - set(self._exclude_disks):
-                raise ExcludeDisksError("Excluding all disks is not allowed")
+            logger.error("Unhandled exception enumerating disks", exc_info=True)
+            names = []
 
         unsupported = []
         remote_keys = set()
-        for disk_name, disk_info in disks.items():
+        for name in names:
             # try 2 times to read the keys since there are SSDs
             # that have a firmware bug that will actually barf
             # on this request. However, nothing is wrong with
@@ -68,15 +85,15 @@ class Fence(object):
             disk = None
             for _ in range(2):
                 try:
-                    disk = Disk(self, disk_name, log_info=disk_info)
+                    disk = open_disk(self.hostid, name)
                     remote_keys.update(disk.get_keys()[1])
                     break
                 except Exception:
-                    logger.warning("Retrying to read keys for disk %r", disk_name)
+                    logger.warning("Retrying to read keys for disk %r", name)
             else:
-                unsupported.append(disk_name)
+                unsupported.append(name)
             if disk is not None:
-                self._disks.add(disk)
+                self.disks[name] = disk
 
         if unsupported:
             logger.warning(
@@ -85,43 +102,75 @@ class Fence(object):
 
         return remote_keys
 
-    def signal_handler(self, signum, frame):
+    def remote_keys(self) -> set[int]:
+        keys = set()
+        for _, remote in run_batch(Disk.get_keys, self.disks.values())[0].values():
+            keys |= remote
+        return keys
+
+    def reset_keys(self, counter: int) -> set[Disk]:
+        """
+        Take the reservation on all disks. On the disks that this host held
+        before, do not take the reservation from another host. If another host
+        holds one of them, it took the disk.
+        """
+        failed: set[Disk] = set()
+        for preempt in (True, False):
+            disks = [d for d in self.disks.values() if (d.wwid in self.held) != preempt]
+            if disks:
+                failed |= run_batch(Disk.reset_keys, disks, counter, preempt)[1]
+        return failed
+
+    def next_window(self) -> list[Disk]:
+        """
+        There is no reason to set keys on every disk, especially for systems
+        with hundreds of them. Set the new key on at most `BATCH_SIZE` disks in
+        each round, and move through the disks in their order.
+        """
+        disks = list(self.disks.values())
+        if len(disks) <= BATCH_SIZE:
+            return disks
+        start = self.window % len(disks)
+        self.window = start + BATCH_SIZE
+        return (disks + disks)[start : start + BATCH_SIZE]
+
+    def signal_handler(self, signum: int, frame: FrameType | None) -> None:
         if signum == signal.SIGHUP:
-            self._reload = True
+            self.reload_requested = True
         elif signum == signal.SIGUSR1:
             logger.info("SIGUSR1 received, logging information")
             self.log_info()
 
-    def init(self, force, reload=False):
-        self.hostid = self.get_hostid()
+    def init(self, force: bool, reload: bool = False) -> int:
+        self.hostid = read_hostid()
         logger.info("Host ID: 0x%x.", self.hostid)
 
         remote_keys = self.load_disks()
-        if not self._disks:
+        if not self.disks:
             logger.error("No disks available, exiting.")
             sys.exit(ExitCode.REGISTER_ERROR.value[0])
 
         if not force:
-            wait = 2 * self._interval + 1
+            wait = 2 * self.interval + 1
             logger.info(
-                "Waiting %d seconds to verify the reservation keys do not change.", wait
+                "Waiting %d seconds to verify the reservation keys do not change.",
+                wait,
             )
             time.sleep(wait)
-            new_remote_keys = self._disks.get_keys()[1]
-            if not new_remote_keys.issubset(remote_keys):
+            if not self.remote_keys().issubset(remote_keys):
                 logger.error("Reservation keys have changed, exiting.")
                 sys.exit(ExitCode.REMOTE_RUNNING.value[0])
             else:
                 logger.info("Reservation keys unchanged.")
 
         newkey = int(time.time()) & 0xFFFFFFFF
-        failed_disks = self._disks.reset_keys(newkey, self._held)
+        failed_disks = self.reset_keys(newkey)
         if failed_disks:
             foreign = [d for d in failed_disks if d.foreign_holder is not None]
             if reload:
                 # On a reload, a new disk that another host holds is an ordinary
                 # failure. Only a disk that this host held was taken from it.
-                foreign = [d for d in foreign if d.wwid in self._held]
+                foreign = [d for d in foreign if d.wwid in self.held]
             if foreign:
                 # Do not drop a disk that another host holds. The pool would be
                 # imported on a disk that rejects the writes of this host.
@@ -134,56 +183,52 @@ class Fence(object):
                 logger.error("%s, exiting.", err)
                 sys.exit(ExitCode.RESERVATION_HELD.value[0])
 
-            rate = int((len(failed_disks) / len(self._disks)) * 100)
+            rate = int((len(failed_disks) / len(self.disks)) * 100)
             if rate > 10:
                 logger.error(
                     "Failed to reset reservations on %d%% of the disks, exiting.", rate
                 )
                 sys.exit(ExitCode.RESERVE_ERROR.value[0])
             for disk in failed_disks:
-                self._disks.remove(disk)
+                del self.disks[disk.name]
 
-        self._held.update(d.wwid for d in self._disks.values())
-        logger.info("Persistent reservation set on %d disks.", len(self._disks))
+        self.held.update(d.wwid for d in self.disks.values())
+        logger.info("Persistent reservation set on %d disks.", len(self.disks))
 
         return newkey
 
-    def log_info(self):
-        logger.info(
-            ", ".join([f"{v.name}: {v.log_info}" for v in self._disks.values()])
-        )
+    def log_info(self) -> None:
+        logger.info(", ".join(f"{d.name}: {d.wwid}" for d in self.disks.values()))
 
-    def loop(self, key):
+    def loop(self, key: int) -> None:
         while True:
-            if self._reload:
+            if self.reload_requested:
                 logger.info("SIGHUP received, reloading.")
                 key = self.init(True, reload=True)
-                self._reload = False
+                self.reload_requested = False
 
             key = 2 if key > 0xFFFFFFFF else key + 1
             logger.debug("Setting new key: 0x%x", key)
-            for failed_disk in list(self._disks.register_keys(key)):
+            for failed_disk in run_batch(Disk.register_key, self.next_window(), key)[1]:
                 try:
-                    resv = failed_disk.get_reservation()
+                    holder = failed_disk.get_reservation()
                 except Exception:
                     logger.warning(
                         "Failed to get current reservation on %r",
                         failed_disk.name,
                         exc_info=True,
                     )
-                    self._disks.remove(failed_disk)
+                    del self.disks[failed_disk.name]
                     continue
                 else:
-                    if all((resv, resv["reservation"])) and self.hostid != (
-                        resv["reservation"] >> 32
-                    ):
+                    if holder is not None and not is_ours(self.hostid, holder):
                         err = f"Reservation on {failed_disk.name!r} preempted!"
                         logger.warning(err)
                         raise PanicExit(err)
 
-                # getting here means we need to try and reset the reservations on the disk.
-                # Do not preempt: if another host took the disk after the read above, it
-                # must keep the disk and this host must panic.
+                # getting here means we need to try and reset the reservations on
+                # the disk. Do not preempt. If another host took the disk after the
+                # read above, it must keep the disk and this host must panic.
                 logger.warning("Trying to reset reservation for %r", failed_disk.name)
                 try:
                     failed_disk.reset_keys(key, preempt=False)
@@ -197,7 +242,6 @@ class Fence(object):
                         failed_disk.name,
                         exc_info=True,
                     )
-                    self._disks.remove(failed_disk)
-                    pass
+                    del self.disks[failed_disk.name]
 
-            time.sleep(self._interval)
+            time.sleep(self.interval)

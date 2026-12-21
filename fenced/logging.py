@@ -3,10 +3,12 @@ import logging.config
 import logging.handlers
 import os
 
+__all__ = ("LOG_FILE", "ensure_logdir_exists", "setup_logging")
+
 LOG_FILE = "/var/log/fenced.log"
 
 
-def ensure_logdir_exists():
+def ensure_logdir_exists() -> None:
     """
     We need to ensure that the directory in `LOG_FILE` exists
     so logging works
@@ -15,7 +17,7 @@ def ensure_logdir_exists():
     os.makedirs(dirname, exist_ok=True)
 
 
-def setup_logging(foreground):
+def setup_logging(foreground: bool) -> None:
     ensure_logdir_exists()
     logging.config.dictConfig(
         {

@@ -1,21 +1,13 @@
-# Run: python3 tests/test_fence.py (or pytest). No hardware: libsgio and nvme are stubbed.
+# The fake drives need no hardware.
 import logging
-import os
-import sys
-import types
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-for name in ("libsgio", "nvme"):
-    sys.modules.setdefault(name, types.ModuleType(name))
-sys.modules["libsgio"].SCSIErrorException = type("SCSIErrorException", (Exception,), {})
-sys.modules["libsgio"].SCSI_OPCODES = types.SimpleNamespace(RESERVATION_CONFLICT=0x18)
-sys.modules["libsgio"].SCSIDevice = object
-sys.modules["nvme"].NvmeDevice = object
+from truenas_pydisk import nvme, scsi
 
-from fenced import fence as fence_module  # noqa: E402
-from fenced.disks import Disk  # noqa: E402
-from fenced.exceptions import PanicExit  # noqa: E402
-from fenced.fence import ExitCode, Fence  # noqa: E402
+from fenced import disks as disks_module
+from fenced import fence as fence_module
+from fenced.disks import BATCH_SIZE, Disk
+from fenced.exceptions import PanicExit
+from fenced.fence import ExitCode, Fence
 
 logging.disable(logging.CRITICAL)
 ME, OTHER = 0x3BCA1DB4, 0xA3BD2F53
@@ -42,82 +34,66 @@ class Drive:
         self.fail_reads = set()
         self.read_count = 0
 
-    def read_reservation(self):
+    def read_reservation(self, fd):
         self.read_count += 1
         if self.read_count in self.fail_reads:
             raise OSError("read failed")
         if self.reads:
-            return {"reservation": self.reads.pop(0)}
-        res = {"reservation": self.holder}
+            return self.reads.pop(0)
+        holder = self.holder
         if self.rotations and self.holder >> 32 == OTHER:
             self.rotations -= 1
-            self.update_key(self.holder, self.holder + 1)
-        return res
+            self.update_key(fd, key=self.holder, new_key=self.holder + 1)
+        return holder
 
-    def read_keys(self):
-        return {"keys": list(self.keys)}
+    def read_keys(self, fd):
+        return tuple(self.keys)
 
-    def register_ignore_key(self, key):
+    def register_ignore_key(self, fd, key):
         self.keys = {k for k in self.keys if k >> 32 != key >> 32} | {key}
 
-    def preempt_key(
-        self, pr_key, cur_key
-    ):  # fenced: preempt_key(holder that it read, its new key)
-        if pr_key not in self.keys:
+    def preempt_key(self, fd, *, key, preempted_key):
+        if preempted_key not in self.keys:
             if self.strict:
                 raise OSError("Reservation Conflict")
             return
-        self.keys.discard(pr_key)
-        if pr_key == self.holder:
-            self.holder = cur_key
+        self.keys.discard(preempted_key)
+        if preempted_key == self.holder:
+            self.holder = key
 
-    def update_key(self, cur_key, new_key):
-        if cur_key not in self.keys:
+    def update_key(self, fd, *, key, new_key):
+        if key not in self.keys:
             raise OSError("Reservation Conflict")
-        self.keys.discard(cur_key)
+        self.keys.discard(key)
         self.keys.add(new_key)
-        if self.holder == cur_key:
+        if self.holder == key:
             self.holder = new_key
 
 
 class BrokenDrive:
     def __getattr__(self, name):
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise OSError("I/O error")
 
         return fail
 
 
-def make_fence(drives, wwids=None):
-    fence = Fence(0, (), False)
-    fence.get_hostid = lambda: ME
-    fence.hostid = ME
+def make_fence(monkeypatch, drives, wwids=None, exclude=()):
+    """
+    Make a Fence for this host that finds the disks in `drives`. Change `drives`
+    and `wwids` to change what the next load of the disks finds.
+    """
+    wwids = {} if wwids is None else wwids
 
-    def load_disks():
-        fence._disks.clear()
-        for name, drive in drives.items():
-            d = Disk.__new__(Disk)
-            d.fence, d.name, d.log_info, d.curkey, d.foreign_holder, d.disk = (
-                fence,
-                name,
-                None,
-                None,
-                None,
-                drive,
-            )
-            d.wwid = (wwids or {}).get(name, f"wwid-{name}")
-            fence._disks.add(d)
-        remote_keys = {
-            k
-            for drv in drives.values()
-            if isinstance(drv, Drive)
-            for k in drv.keys
-            if k >> 32 != ME
-        }
-        return remote_keys
+    def open_disk(hostid, name):
+        wwid = wwids.get(name, f"wwid-{name}")
+        drive = drives[name]
+        return Disk(name=name, wwid=wwid, hostid=hostid, pr=drive, file=None, fd=-1)
 
-    fence.load_disks = load_disks
-    return fence
+    monkeypatch.setattr(fence_module, "read_hostid", lambda: ME)
+    monkeypatch.setattr(fence_module, "list_disks", lambda: tuple(drives))
+    monkeypatch.setattr(fence_module, "open_disk", open_disk)
+    return Fence(interval=0, exclude_disks=exclude, hostid=ME)
 
 
 def healthy(count):
@@ -132,41 +108,41 @@ def exit_code(func):
     return 0
 
 
-def test_key_changes_between_read_and_preempt():
+def test_key_changes_between_read_and_preempt(monkeypatch):
     drive = Drive(rotations=1)
-    make_fence({"sda": drive}).init(True)
+    make_fence(monkeypatch, {"sda": drive}).init(True)
     assert drive.holder == ME << 32 | drive.holder & 0xFFFFFFFF, hex(drive.holder)
 
 
-def test_preempt_conflict_is_retried():
+def test_preempt_conflict_is_retried(monkeypatch):
     drive = Drive(rotations=1, strict=True)
-    make_fence({"sda": drive}).init(True)
+    make_fence(monkeypatch, {"sda": drive}).init(True)
     assert drive.holder >> 32 == ME, hex(drive.holder)
 
 
-def test_other_host_keeps_the_disk():
-    fence = make_fence({**healthy(19), "sdz": Drive(rotations=99)})
+def test_other_host_keeps_the_disk(monkeypatch):
+    fence = make_fence(monkeypatch, {**healthy(19), "sdz": Drive(rotations=99)})
     assert exit_code(lambda: fence.init(True)) == ExitCode.RESERVATION_HELD.value[0]
 
 
-def test_forced_start_drops_a_dead_disk():
+def test_forced_start_drops_a_dead_disk(monkeypatch):
     # A dead disk must not stop a forced takeover. The 10% rule applies.
-    fence = make_fence({**healthy(19), "sdz": BrokenDrive()})
+    fence = make_fence(monkeypatch, {**healthy(19), "sdz": BrokenDrive()})
     fence.init(True)
-    assert "sdz" not in fence._disks and len(fence._disks) == 19
+    assert "sdz" not in fence.disks and len(fence.disks) == 19
 
 
-def test_one_failed_read_does_not_fail_the_disk():
+def test_one_failed_read_does_not_fail_the_disk(monkeypatch):
     # The read after the takeover (read 2) fails. The next try finds this host as the holder.
     drive = Drive()
     drive.fail_reads = {2}
-    fence = make_fence({**healthy(19), "sdz": drive})
+    fence = make_fence(monkeypatch, {**healthy(19), "sdz": drive})
     fence.init(True)
-    assert "sdz" in fence._disks and drive.holder >> 32 == ME, hex(drive.holder)
+    assert "sdz" in fence.disks and drive.holder >> 32 == ME, hex(drive.holder)
 
 
 def take_over(drive):
-    # The other host preempts this host: it holds the disk, and the key of this host is gone.
+    # The other host preempts this host. It holds the disk, and the key of this host is gone.
     drive.holder = OTHER << 32 | 0x9000
     drive.keys = {drive.holder}
 
@@ -179,22 +155,22 @@ def reload_panics(fence):
     return False
 
 
-def test_old_holder_does_not_outlive_a_failed_read():
+def test_old_holder_does_not_outlive_a_failed_read(monkeypatch):
     # Try 1 meets the race and reads the other host. Try 2 takes the disk, but
     # the reads from then on fail. The holder is unknown, so this is an
     # ordinary failure, not code 8.
     drive = Drive(rotations=1)
     drive.fail_reads = {4, 5, 6}
-    fence = make_fence({**healthy(19), "sdz": drive})
+    fence = make_fence(monkeypatch, {**healthy(19), "sdz": drive})
     assert exit_code(lambda: fence.init(True)) == 0
-    assert "sdz" not in fence._disks
+    assert "sdz" not in fence.disks
 
 
-def test_reload_does_not_take_back_a_disk():
+def test_reload_does_not_take_back_a_disk(monkeypatch):
     # This host held the disk. The other host took it, and a reload came
     # before the loop found it. The reload must panic and not preempt.
     drive = Drive()
-    fence = make_fence({"sda": drive})
+    fence = make_fence(monkeypatch, {"sda": drive})
     fence.init(True)
     take_over(drive)
     holder = drive.holder
@@ -202,23 +178,23 @@ def test_reload_does_not_take_back_a_disk():
     assert drive.holder == holder, hex(drive.holder)
 
 
-def test_reload_ignores_a_new_disk_that_another_host_holds():
+def test_reload_ignores_a_new_disk_that_another_host_holds(monkeypatch):
     # A disk added after the start that another host keeps is an ordinary
     # failure. It must not panic the active controller.
     drives = healthy(19)
-    fence = make_fence(drives)
+    fence = make_fence(monkeypatch, drives)
     fence.init(True)
     drives["sdz"] = Drive(rotations=99)
     assert not reload_panics(fence)
-    assert "sdz" not in fence._disks and len(fence._disks) == 19
+    assert "sdz" not in fence.disks and len(fence.disks) == 19
 
 
-def test_held_disks_follow_the_wwid():
+def test_held_disks_follow_the_wwid(monkeypatch):
     # The held disk comes back as sdb, and a different disk now has its old
     # name sda. The held disk must not be taken back, and the new one is taken.
     held, new = Drive(), Drive()
     drives, wwids = {"sda": held}, {"sda": "naa.held"}
-    fence = make_fence(drives, wwids)
+    fence = make_fence(monkeypatch, drives, wwids)
     fence.init(True)
     take_over(held)
     drives.clear()
@@ -228,60 +204,66 @@ def test_held_disks_follow_the_wwid():
     assert held.holder >> 32 == OTHER and new.holder >> 32 == ME
 
 
-def test_dropped_disk_stays_held():
+def test_dropped_disk_stays_held(monkeypatch):
     # The loop dropped the disk from its list, and then the other host took
     # it. A reload must not take it back.
     drive = Drive()
-    fence = make_fence({"sda": drive})
+    fence = make_fence(monkeypatch, {"sda": drive})
     fence.init(True)
-    fence._disks.remove(fence._disks["sda"])
+    del fence.disks["sda"]
     take_over(drive)
     assert reload_panics(fence)
     assert drive.holder >> 32 == OTHER
 
 
-def test_reload_takes_a_new_disk():
+def test_reload_takes_a_new_disk(monkeypatch):
     # A disk added after a takeover can still have the reservation of the old host.
     drive = Drive()
-    make_fence({"sda": drive}).init(True, reload=True)
+    make_fence(monkeypatch, {"sda": drive}).init(True, reload=True)
     assert drive.holder >> 32 == ME, hex(drive.holder)
 
 
-def test_load_disks_when_first_disk_fails():
-    class OneBadDisk(Disk):
-        def __init__(self, fence, name, log_info=None):
-            if name == "sda":
-                raise OSError("cannot open")
-            self.name = name
+def test_load_disks_when_first_disk_fails(monkeypatch):
+    fence = make_fence(monkeypatch, {"sda": Drive(), "sdb": Drive()})
+    opener = fence_module.open_disk
 
-        def get_keys(self):
-            return None, set()
+    def open_disk(hostid, name):
+        if name == "sda":
+            raise OSError("cannot open")
+        return opener(hostid, name)
 
-    fence = Fence(0, (), False)
-    impl, disk = fence_module.load_disks_impl, fence_module.Disk
-    fence_module.load_disks_impl = lambda exclude, use_zpools: {
-        "sda": "sda",
-        "sdb": "sdb",
-    }
-    fence_module.Disk = OneBadDisk
-    try:
-        fence.load_disks()
-    finally:
-        fence_module.load_disks_impl, fence_module.Disk = impl, disk
-    assert list(fence._disks) == ["sdb"], list(fence._disks)
+    monkeypatch.setattr(fence_module, "open_disk", open_disk)
+    fence.load_disks()
+    assert list(fence.disks) == ["sdb"], list(fence.disks)
 
 
-def loop_panics(fence):
-    def one_pass(seconds):
-        raise AssertionError("loop() did not panic")
+def test_load_disks_keeps_only_sd_and_nvme(monkeypatch):
+    # The other disks of list_disks() have no persistent reservations.
+    names = ("sda", "sdb", "nvme0n1", "pmem0", "vda", "xvda")
+    fence = make_fence(monkeypatch, {n: Drive() for n in names}, exclude=("sdb",))
+    fence.load_disks()
+    assert sorted(fence.disks) == ["nvme0n1", "sda"], list(fence.disks)
 
-    sleep, fence_module.time.sleep = fence_module.time.sleep, one_pass
-    try:
-        fence.loop(5)
-    except PanicExit:
-        return True
-    finally:
-        fence_module.time.sleep = sleep
+
+def test_window_moves_through_all_disks(monkeypatch):
+    fence = make_fence(monkeypatch, healthy(BATCH_SIZE * 2 + 10))
+    fence.load_disks()
+    seen = set()
+    for _ in range(3):
+        window = fence.next_window()
+        assert len(window) == BATCH_SIZE
+        seen.update(d.name for d in window)
+    assert seen == set(fence.disks)
+
+
+def test_tri_mode_disk_uses_nvme(monkeypatch):
+    vendors = {"/sys/block/sda/device": "NVMe", "/sys/block/sdb/device": "HGST"}
+    monkeypatch.setattr(
+        disks_module, "read_inquiry", lambda device: (vendors[device], "", "")
+    )
+    assert disks_module.pr_module("nvme0n1") is nvme
+    assert disks_module.pr_module("sda") is nvme
+    assert disks_module.pr_module("sdb") is scsi
 
 
 class NoNewReservation(Drive):
@@ -290,54 +272,49 @@ class NoNewReservation(Drive):
         super().__init__()
         self.holder, self.keys = None, set()
 
-    def register_new_key(self, key):
+    def register_new_key(self, fd, key):
         raise OSError("I/O error")
 
 
-def run_one_pass(fence):
+def run_one_pass(monkeypatch, fence):
+    """Run one pass of the loop. Return True if the pass panics."""
+
     class OnePass(Exception):
         pass
 
     def stop(seconds):
         raise OnePass()
 
-    sleep, fence_module.time.sleep = fence_module.time.sleep, stop
+    monkeypatch.setattr(fence_module.time, "sleep", stop)
     try:
         fence.loop(5)
+    except PanicExit:
+        return True
     except OnePass:
-        pass
-    finally:
-        fence_module.time.sleep = sleep
+        return False
 
 
-def test_loop_restore_makes_one_attempt():
+def test_loop_restore_makes_one_attempt(monkeypatch):
     # The loop restores a lost reservation without a preempt, so it does not
-    # need the retries for the race. One attempt is 3 reads: the read of the
-    # loop, the read in _reset_keys() and the read after it.
+    # need the retries for the race. One attempt is 3 reads. These are the read
+    # of the loop, the read in take() and the read after it.
     drive = NoNewReservation()
-    fence = make_fence({"sda": drive})
+    fence = make_fence(monkeypatch, {"sda": drive})
     fence.load_disks()
-    fence._disks["sda"].curkey = ME << 32 | 4
-    run_one_pass(fence)
-    assert "sda" not in fence._disks and drive.read_count == 3, drive.read_count
+    fence.disks["sda"].curkey = ME << 32 | 4
+    assert not run_one_pass(monkeypatch, fence)
+    assert "sda" not in fence.disks and drive.read_count == 3, drive.read_count
 
 
-def test_loop_does_not_take_back_a_disk():
+def test_loop_does_not_take_back_a_disk(monkeypatch):
     # The other host preempted the key of this host, so the replace fails. The
     # first read of the loop shows no holder (a failed report or a race). The
     # loop must not preempt the other host.
     drive = Drive()
     drive.reads = [None]
-    fence = make_fence({"sda": drive})
+    fence = make_fence(monkeypatch, {"sda": drive})
     fence.load_disks()
-    fence._disks["sda"].curkey = ME << 32 | 4
+    fence.disks["sda"].curkey = ME << 32 | 4
     holder = drive.holder
-    assert loop_panics(fence)
+    assert run_one_pass(monkeypatch, fence)
     assert drive.holder == holder, hex(drive.holder)
-
-
-if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
-            print("ok", name)
