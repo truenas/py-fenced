@@ -1,0 +1,39 @@
+name: pytest CI
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+
+  workflow_dispatch:
+
+jobs:
+  test:
+    # Build and install the Debian package in the TrueNAS image that the middleware
+    # tests use, and test the installed package there. The image has the Python and
+    # the packages of TrueNAS.
+    runs-on: ubuntu-latest
+    container: ghcr.io/truenas/middleware:master
+    timeout-minutes: 30
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and install the Debian package
+        run: |
+          apt-get update
+          apt-get build-dep --yes --no-install-recommends ./
+          dpkg-buildpackage --build=binary --no-sign
+          dpkg --install ../python3-fenced_*.deb
+
+      - name: Run the tests
+        # A copy of the tests imports the installed package and not the source tree.
+        # The version test reads pyproject.toml and the Debian changelog.
+        run: |
+          mkdir /tmp/copy
+          cp -r tests pyproject.toml debian /tmp/copy/
+          cd /tmp/copy
+          python3 -m pytest -v

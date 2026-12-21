@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fenced"
+description = "TrueNAS fencing daemon"
+version = "1.0.0"
+requires-python = ">=3.13"
+license = "BSD-3-Clause"
+
+[project.scripts]
+fenced = "fenced.main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fenced*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["fenced"]
+exclude = ["^tests/"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    # pycodestyle
+    "E",
+    # Pyflakes
+    "F",
+    # isort
+    "I",
+]
+
+[tool.ruff.lint.pycodestyle]
+# The formatter wraps code at `line-length`. E501 flags only what the formatter
+# cannot wrap (long strings, comments, docstrings) beyond this limit.
+max-line-length = 120
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true

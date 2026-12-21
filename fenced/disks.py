@@ -1,10 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as fut_wait
 import logging
-from concurrent.futures import ThreadPoolExecutor, wait as fut_wait
-
-from fenced.scsi_generic import inquiry
 
 from libsgio import SCSIDevice as SCSI
 from nvme import NvmeDevice as NVME
+
+from fenced.scsi_generic import inquiry
 
 SET_DISKS_CAP = 30
 RESET_ATTEMPTS = 3
@@ -12,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 def fmt_key(key):
-    return None if key is None else f'0x{key:x}'
+    return None if key is None else f"0x{key:x}"
 
 
 def read_wwid(name):
@@ -22,7 +23,7 @@ def read_wwid(name):
     it does not change between controllers or after a reboot. A disk without
     one keys on its name.
     """
-    for path in (f'/sys/block/{name}/device/wwid', f'/sys/block/{name}/wwid'):
+    for path in (f"/sys/block/{name}/device/wwid", f"/sys/block/{name}/wwid"):
         try:
             with open(path) as f:
                 return f.read().strip()
@@ -32,7 +33,6 @@ def read_wwid(name):
 
 
 class Disks(dict):
-
     def __init__(self, fence):
         self.fence = fence
         self._set_disks = set()
@@ -60,11 +60,7 @@ class Disks(dict):
                 newset = set(list(newset)[:SET_DISKS_CAP])
                 self._set_disks.update(newset)
             else:
-                newset.update(set(
-                    list(
-                        self.values()
-                    )[:SET_DISKS_CAP - len(newset)]
-                ))
+                newset.update(set(list(self.values())[: SET_DISKS_CAP - len(newset)]))
                 self._set_disks = newset
             return newset
         else:
@@ -79,16 +75,18 @@ class Disks(dict):
         disks = disks or self.values()
         executor = ThreadPoolExecutor(max_workers=SET_DISKS_CAP)
         try:
-            fs = {
-                executor.submit(getattr(disk, method), *args): disk
-                for disk in disks
-            }
+            fs = {executor.submit(getattr(disk, method), *args): disk for disk in disks}
             done_notdone = fut_wait(fs.keys(), timeout=30)
         finally:
             executor.shutdown(wait=False)
         failed = {fs[i] for i in done_notdone.not_done}
         if failed:
-            logger.warning('method %r with args %r timed out for %d disk(s)', method, args, len(failed))
+            logger.warning(
+                "method %r with args %r timed out for %d disk(s)",
+                method,
+                args,
+                len(failed),
+            )
         for i in done_notdone.done:
             if done_callback:
                 done_callback(i, fs, failed)
@@ -97,7 +95,13 @@ class Disks(dict):
                     i.result()
                 except Exception:
                     disk = fs[i]
-                    logger.warning('method %r with args %r for disk %r failed.', method, args, disk, exc_info=True)
+                    logger.warning(
+                        "method %r with args %r for disk %r failed.",
+                        method,
+                        args,
+                        disk,
+                        exc_info=True,
+                    )
                     failed.add(disk)
         return failed
 
@@ -116,11 +120,11 @@ class Disks(dict):
             except Exception:
                 failed.add(fs[i])
 
-        failed = self._run_batch('get_keys', done_callback=callback)
+        failed = self._run_batch("get_keys", done_callback=callback)
         return keys, remote_keys, failed
 
     def register_keys(self, newkey):
-        return self._run_batch('register_key', [newkey], disks=self._get_set_disks())
+        return self._run_batch("register_key", [newkey], disks=self._get_set_disks())
 
     def reset_keys(self, newkey, held=()):
         """
@@ -132,12 +136,11 @@ class Disks(dict):
         for preempt in (True, False):
             disks = [d for d in self.values() if (d.wwid in held) != preempt]
             if disks:
-                failed |= self._run_batch('reset_keys', [newkey, preempt], disks=disks)
+                failed |= self._run_batch("reset_keys", [newkey, preempt], disks=disks)
         return failed
 
 
 class Disk(object):
-
     def __init__(self, fence, name, log_info=None):
         self.fence = fence
         self.name = name
@@ -145,19 +148,19 @@ class Disk(object):
         self.log_info = log_info
         self.curkey = None
         self.foreign_holder = None
-        self.disk = self.__parse_disk(f'/dev/{name}')
+        self.disk = self.__parse_disk(f"/dev/{name}")
 
     def __repr__(self):
-        return f'<Disk: {self.name}>'
+        return f"<Disk: {self.name}>"
 
     def __str__(self):
         return self.name
 
     def __parse_disk(self, disk):
-        if disk.find('nvme') != -1:
+        if disk.find("nvme") != -1:
             # enumerated as a proper nvme device
             return NVME(disk)
-        elif inquiry(disk)['vendor'].lower() == 'nvme':
+        elif inquiry(disk)["vendor"].lower() == "nvme":
             # tri-mode HBA on h-series platform enumerates
             # nvme devices as SCSI devices. Must check the
             # T10 vendor string from the device itself to
@@ -169,7 +172,7 @@ class Disk(object):
     def get_keys(self):
         host_key = None
         remote_keys = set()
-        for key in self.disk.read_keys()['keys']:
+        for key in self.disk.read_keys()["keys"]:
             # First 4 bytes are the host id
             if key >> 32 == self.fence.hostid:
                 host_key = key
@@ -181,7 +184,7 @@ class Disk(object):
         return self.disk.read_reservation()
 
     def register_key(self, newkey):
-        newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
+        newkey = self.fence.hostid << 32 | (newkey & 0xFFFFFFFF)
         self.disk.update_key(self.curkey, newkey)
         self.curkey = newkey
 
@@ -196,7 +199,7 @@ class Disk(object):
         Thus we read the holder again, and if it is not this host, we try again
         with the current key.
         """
-        newkey = self.fence.hostid << 32 | (newkey & 0xffffffff)
+        newkey = self.fence.hostid << 32 | (newkey & 0xFFFFFFFF)
         self.foreign_holder = None
         # The retries are for the race with the key replace of the other host,
         # which only a preempt can meet.
@@ -206,40 +209,56 @@ class Disk(object):
             try:
                 self._reset_keys(newkey, preempt)
             except Exception:
-                logger.warning('%s: failed to reset the reservation (attempt %d of %d)',
-                               self.name, attempt, attempts, exc_info=True)
+                logger.warning(
+                    "%s: failed to reset the reservation (attempt %d of %d)",
+                    self.name,
+                    attempt,
+                    attempts,
+                    exc_info=True,
+                )
             try:
-                holder = self.get_reservation()['reservation']
+                holder = self.get_reservation()["reservation"]
             except Exception:
-                logger.warning('%s: failed to read the reservation (attempt %d of %d)',
-                               self.name, attempt, attempts, exc_info=True)
+                logger.warning(
+                    "%s: failed to read the reservation (attempt %d of %d)",
+                    self.name,
+                    attempt,
+                    attempts,
+                    exc_info=True,
+                )
                 continue
             if holder == newkey:
                 self.curkey = newkey
                 return
-            logger.warning('%s: reservation holder is %s, not %s (attempt %d of %d)',
-                           self.name, fmt_key(holder), fmt_key(newkey), attempt, attempts)
+            logger.warning(
+                "%s: reservation holder is %s, not %s (attempt %d of %d)",
+                self.name,
+                fmt_key(holder),
+                fmt_key(newkey),
+                attempt,
+                attempts,
+            )
 
         if holder is not None and holder >> 32 != self.fence.hostid:
             self.foreign_holder = holder
-        raise OSError(f'{self.name}: this host is not the reservation holder')
+        raise OSError(f"{self.name}: this host is not the reservation holder")
 
     def _reset_keys(self, newkey, preempt=True):
         reservation = self.get_reservation()
-        if reservation['reservation'] is not None:
-            if reservation['reservation'] >> 32 != self.fence.hostid:
+        if reservation["reservation"] is not None:
+            if reservation["reservation"] >> 32 != self.fence.hostid:
                 if not preempt:
                     # reset_keys() reads the holder and stops
                     return
                 # reservation isn't ours so register new key
                 # and preempt the other reservation
                 self.disk.register_ignore_key(newkey)
-                self.disk.preempt_key(reservation['reservation'], newkey)
-            elif reservation['reservation'] >> 32 == self.fence.hostid:
+                self.disk.preempt_key(reservation["reservation"], newkey)
+            elif reservation["reservation"] >> 32 == self.fence.hostid:
                 # reservation is owned by us so simply update
                 # the existing reservation with the new key
-                self.disk.update_key(reservation['reservation'], newkey)
-        elif not self.disk.read_keys()['keys']:
+                self.disk.update_key(reservation["reservation"], newkey)
+        elif not self.disk.read_keys()["keys"]:
             # check to see if there are even keys on disk
             self.disk.register_new_key(newkey)
             self.disk.reserve_key(newkey)
