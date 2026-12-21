@@ -225,15 +225,17 @@ def run_batch[T](
     results = {}
     for future in done:
         disk = futures[future]
-        try:
+        # Do not raise the error again in this frame. Its traceback would then hold
+        # this frame and with it every disk of the batch in a reference cycle.
+        if (error := future.exception()) is None:
             results[disk] = future.result()
-        except Exception:
+        else:
             logger.warning(
                 "%s with args %r for disk %s failed.",
                 func.__name__,
                 args,
                 disk.name,
-                exc_info=True,
+                exc_info=error,
             )
             failed.add(disk)
     return results, failed

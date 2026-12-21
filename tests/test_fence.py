@@ -1,11 +1,16 @@
 # The fake drives need no hardware.
+import gc
 import logging
+import os
+import threading
+import weakref
 
+import pytest
 from truenas_pydisk import nvme, scsi
 
 from fenced import disks as disks_module
 from fenced import fence as fence_module
-from fenced.disks import BATCH_SIZE, Disk
+from fenced.disks import BATCH_SIZE, Disk, run_batch
 from fenced.exceptions import PanicExit
 from fenced.fence import ExitCode, Fence
 
@@ -318,3 +323,64 @@ def test_loop_does_not_take_back_a_disk(monkeypatch):
     holder = drive.holder
     assert run_one_pass(monkeypatch, fence)
     assert drive.holder == holder, hex(drive.holder)
+
+
+def released(ref):
+    """
+    Tell if the object of `ref` is freed within one second. A worker thread can
+    keep its call for a short time after the future is done.
+    """
+    for _ in range(100):
+        if ref() is None:
+            return True
+        threading.Event().wait(0.01)
+    return False
+
+
+def test_run_batch_does_not_keep_the_disks():
+    # Without the cyclic garbage collector, a failed call must not keep the disks
+    # of its batch, so that their files close.
+    class Item:
+        def __init__(self, name):
+            self.name = name
+
+    def work(item):
+        if item.name == "bad":
+            raise OSError("No such device")
+
+    items = [Item("good"), Item("bad")]
+    refs = [weakref.ref(item) for item in items]
+    gc.disable()
+    try:
+        assert {item.name for item in run_batch(work, items)[1]} == {"bad"}
+        del items
+        assert all(released(ref) for ref in refs)
+    finally:
+        gc.enable()
+
+
+def test_loop_does_not_keep_a_dropped_disk(monkeypatch):
+    # The loop drops a disk that fails. Its file must close before the next key,
+    # so that the disk gets its old name when it comes back.
+    fence = make_fence(monkeypatch, {"sdz": BrokenDrive()})
+    fence.load_disks()
+    fence.disks["sdz"].curkey = ME << 32 | 4
+    fence.disks["sdz"].file = open(os.devnull, "rb", buffering=0)
+    dropped = weakref.ref(fence.disks["sdz"].file)
+    seen = []
+
+    class OnePass(Exception):
+        pass
+
+    def stop(seconds):
+        seen.append(released(dropped))
+        raise OnePass()
+
+    monkeypatch.setattr(fence_module.time, "sleep", stop)
+    gc.disable()
+    try:
+        with pytest.raises(OnePass):
+            fence.loop(5)
+    finally:
+        gc.enable()
+    assert "sdz" not in fence.disks and seen == [True], seen

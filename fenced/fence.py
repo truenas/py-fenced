@@ -209,39 +209,43 @@ class Fence:
 
             key = 2 if key > 0xFFFFFFFF else key + 1
             logger.debug("Setting new key: 0x%x", key)
-            for failed_disk in run_batch(Disk.register_key, self.next_window(), key)[1]:
-                try:
-                    holder = failed_disk.get_reservation()
-                except Exception:
-                    logger.warning(
-                        "Failed to get current reservation on %r",
-                        failed_disk.name,
-                        exc_info=True,
-                    )
-                    del self.disks[failed_disk.name]
-                    continue
-                else:
-                    if holder is not None and not is_ours(self.hostid, holder):
-                        err = f"Reservation on {failed_disk.name!r} preempted!"
-                        logger.warning(err)
-                        raise PanicExit(err)
-
-                # getting here means we need to try and reset the reservations on
-                # the disk. Do not preempt. If another host took the disk after the
-                # read above, it must keep the disk and this host must panic.
-                logger.warning("Trying to reset reservation for %r", failed_disk.name)
-                try:
-                    failed_disk.reset_keys(key, preempt=False)
-                except Exception:
-                    if failed_disk.foreign_holder is not None:
-                        err = f"Reservation on {failed_disk.name!r} preempted!"
-                        logger.warning(err)
-                        raise PanicExit(err)
-                    logger.warning(
-                        "Failed to reset reservation on %r",
-                        failed_disk.name,
-                        exc_info=True,
-                    )
-                    del self.disks[failed_disk.name]
-
+            self.recover(run_batch(Disk.register_key, self.next_window(), key)[1], key)
             time.sleep(self.interval)
+
+    def recover(self, failed: set[Disk], key: int) -> None:
+        """
+        Handle the disks on which the change of the key failed. Panic if another
+        host took one of them. Otherwise restore the reservation of this host, or
+        drop the disk when that fails. The loop calls this method so that no
+        reference to a dropped disk stays after the call, and its file closes.
+        """
+        for disk in failed:
+            try:
+                holder = disk.get_reservation()
+            except Exception:
+                logger.warning(
+                    "Failed to get current reservation on %r", disk.name, exc_info=True
+                )
+                del self.disks[disk.name]
+                continue
+            else:
+                if holder is not None and not is_ours(self.hostid, holder):
+                    err = f"Reservation on {disk.name!r} preempted!"
+                    logger.warning(err)
+                    raise PanicExit(err)
+
+            # getting here means we need to try and reset the reservations on
+            # the disk. Do not preempt. If another host took the disk after the
+            # read above, it must keep the disk and this host must panic.
+            logger.warning("Trying to reset reservation for %r", disk.name)
+            try:
+                disk.reset_keys(key, preempt=False)
+            except Exception:
+                if disk.foreign_holder is not None:
+                    err = f"Reservation on {disk.name!r} preempted!"
+                    logger.warning(err)
+                    raise PanicExit(err)
+                logger.warning(
+                    "Failed to reset reservation on %r", disk.name, exc_info=True
+                )
+                del self.disks[disk.name]
