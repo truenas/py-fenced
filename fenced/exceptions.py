@@ -1,6 +1,5 @@
+__all__ = ("PanicExit",)
+
+
 class PanicExit(SystemExit):
-    pass
-
-
-class ExcludeDisksError(Exception):
     pass

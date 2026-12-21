@@ -12,14 +12,23 @@ import time
 from truenas_api_client import Client
 
 from fenced.constants import FENCED_ALERT_FILE, PID_FILE
-from fenced.exceptions import ExcludeDisksError, PanicExit
+from fenced.exceptions import PanicExit
 from fenced.fence import ExitCode, Fence
 from fenced.logging import setup_logging
+
+__all__ = (
+    "is_running",
+    "main",
+    "panic",
+    "parse_ed",
+    "set_resource_limits",
+    "update_pid_file",
+)
 
 logger = logging.getLogger(__name__)
 
 
-def is_running():
+def is_running() -> bool:
     """
     Check if there is a currently running fenced process.
     Multiple fenced processes running on the same system will
@@ -39,7 +48,7 @@ def is_running():
     return running
 
 
-def update_pid_file():
+def update_pid_file() -> None:
     """
     We call this method after we have fork()'ed
     """
@@ -48,7 +57,7 @@ def update_pid_file():
             f.write(str(os.getpid()))
 
 
-def panic(reason):
+def panic(reason: object) -> None:
     """
     An unclean reboot is going to occur.
     Try to create this file and write epoch time to it. After we panic,
@@ -76,7 +85,7 @@ def panic(reason):
         f.write("b")
 
 
-def set_resource_limits():
+def set_resource_limits() -> None:
     """
     On an M60 HA system with 12x ES102 JBODs, we have 1255 disks which
     means when fenced tries to open each disk, kernel shuts it down
@@ -87,11 +96,11 @@ def set_resource_limits():
     resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
 
-def parse_ed(value) -> tuple[str] | tuple:
+def parse_ed(value: str) -> tuple[str, ...]:
     """This method is used to parse the disks to be excluded
     from fenced. This is given to us by the caller exclusively.
     """
-    parsed = list()
+    parsed: list[str] = list()
     try:
         for i in value.split():
             for j in i.split(","):
@@ -103,7 +112,7 @@ def parse_ed(value) -> tuple[str] | tuple:
     return tuple(parsed)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--force",
@@ -154,7 +163,7 @@ def main():
         sys.exit(rc)
 
     set_resource_limits()
-    fence = Fence(args.interval, args.exclude_disks, args.use_zpools)
+    fence = Fence(interval=args.interval, exclude_disks=args.exclude_disks)
     newkey = fence.init(args.force)
 
     if not args.foreground:
@@ -182,10 +191,6 @@ def main():
             sys.exit(rc)
         else:
             panic(e)
-    except ExcludeDisksError:
-        rc, err = ExitCode.EXCLUDE_DISKS_ERROR.value
-        logger.critical(err, exc_info=True)
-        sys.exit(rc)
     except Exception:
         rc, err = ExitCode.UNKNOWN.value
         logger.critical(err, exc_info=True)
